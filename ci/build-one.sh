@@ -125,6 +125,9 @@ fi
 # *.env and the build of the tag dated on that weekday runs with
 # --storage permanent: its own blobs never expire, and every ephemeral blob it
 # reuses is promoted, so the whole closure of that week's release is pinned.
+# It may list several weekdays, space-separated: "1 2 3 4 5 6 7" keeps every
+# tag the check builds (slc9-release's _TEST cuts, whose stubs a b3:// reader
+# would otherwise find dangling after the blob expires).
 #
 # Decided from the date IN THE TAG, not from today: every worker, and any
 # rebuild of the same tag, makes the same choice. Set here rather than in the
@@ -141,7 +144,7 @@ print(datetime.datetime.strptime(m.group(1), "%Y%m%d").isoweekday())
 ' "$PR_NUMBER") || _weekday=
   if [ -z "$_weekday" ]; then
     echo "$env_name: no YYYYMMDD date in tag $PR_NUMBER, building it ephemeral" >&2
-  elif [ "$_weekday" = "$PERMANENT_STORAGE_WEEKDAY" ]; then
+  elif case " $PERMANENT_STORAGE_WEEKDAY " in *" $_weekday "*) true ;; *) false ;; esac; then
     ALIBUILD_STORAGE=permanent
     echo "$env_name: $PR_NUMBER is dated on weekday $_weekday, building it with --storage permanent" >&2
   fi
