@@ -532,7 +532,12 @@ job "cocoindex-mcp" {
         OIDC_AUDIENCE = "ali-ci-mcp"
         # The portal role mapped to the e-group alice-member (claim cern_roles).
         OIDC_REQUIRED_ROLE = "alice-member"
+        # The public PKCE client users log in with, and the port of its
+        # registered http://localhost:<port>/callback: shown on the install page.
+        OIDC_CLIENT_ID     = "ali-ci-mcp"
+        OIDC_CALLBACK_PORT = "33418"
         # Exactly the URL clients use: the RFC 9728 metadata's "resource".
+        # Its /install (https://ali-ci.cern.ch/mcp/install) is the install page.
         MCP_PUBLIC_URL = "https://ali-ci.cern.ch/mcp"
         # DECISION: the public host name, also in the Traefik rules below.
         MCP_ALLOWED_HOSTS = "ali-ci.cern.ch"
@@ -555,6 +560,15 @@ job "cocoindex-mcp" {
         left_delimiter  = "[[%%"
         right_delimiter = "%%]]"
         data            = file("mcp_server.py")
+      }
+
+      # The install page, served at /mcp/install.
+      template {
+        destination     = "local/install_page.py"
+        change_mode     = "restart"
+        left_delimiter  = "[[%%"
+        right_delimiter = "%%]]"
+        data            = file("install_page.py")
       }
 
       template {
@@ -645,7 +659,7 @@ job "cocoindex-mcp" {
         port = "http"
         tags = [
           # https://ali-ci.cern.ch/mcp, passed through as it is: the server
-          # answers on /mcp. Apache on the frontends serves ali-ci.cern.ch and
+          # answers on /mcp, and on /mcp/install with the install page. Apache on the frontends serves ali-ci.cern.ch and
           # must list /mcp in public_paths (DESIGN.md, 8).
           "traefik.http.routers.cocoindex-mcp.rule=Host(`ali-ci.cern.ch`) && (Path(`/mcp`) || PathPrefix(`/mcp/`))",
           # RFC 9728 metadata for https://ali-ci.cern.ch/mcp lives at the host

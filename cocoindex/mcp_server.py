@@ -32,6 +32,11 @@ Environment (beyond reader.py's COCO_STORE / COCO_CACHE / EMBED_MODEL):
     OIDC_SCOPES            scopes_supported in that metadata (default "openid")
     OIDC_JWKS_URL          default: jwks_uri of the issuer's discovery document
     OIDC_JWKS_MIN_REFRESH_S  floor between JWKS fetches on an unknown kid (60)
+    OIDC_CLIENT_ID         the public (PKCE, no secret) portal client users log in
+                           with, shown on the install page (default: the first
+                           OIDC_AUDIENCE)
+    OIDC_CALLBACK_PORT     the port of its http://localhost:<port>/callback redirect
+                           URI, shown on the install page (default 33418)
     MCP_ALLOWED_HOSTS    HTTP only: comma list of Host header values accepted
                          (DNS-rebinding protection), e.g. "ali-ci.cern.ch".
     MCP_MAX_CONCURRENT   queries running at once (default 4): each vector search
@@ -102,6 +107,7 @@ import jwt  # pyjwt[crypto], a dependency of mcp
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import reader  # noqa: E402
 import metrics  # noqa: E402
+import install_page  # noqa: E402
 import embedroute  # noqa: E402
 
 # logscan.py (signatures of error text) ships next to this file in the job and
@@ -1791,6 +1797,28 @@ async def healthz(request):
     return JSONResponse({"run_id": m and m["run_id"], "error": SNAP.error}, status_code=200 if m else 503)
 
 
+# How to connect, for people: <public URL>/install, no auth (BearerAuth lets it
+# through). Behind Traefik and Apache it is under /mcp/, which both already pass.
+INSTALL_PATH = "/mcp/install"
+
+
+@server.custom_route(INSTALL_PATH, methods=["GET"])
+async def install(request):
+    from starlette.responses import HTMLResponse
+    env = os.environ
+    # The URL clients dial: MCP_PUBLIC_URL, else what this request came in on.
+    public_url = env.get("MCP_PUBLIC_URL") or f"{request.url.scheme}://{request.url.netloc}/mcp"
+    audience = [a for a in env.get("OIDC_AUDIENCE", "").split(",") if a]
+    page = install_page.render(
+        public_url, [(t.name, t.description) for t in await server.list_tools()],
+        issuer=env.get("OIDC_ISSUER"), client_id=env.get("OIDC_CLIENT_ID") or (audience[:1] or [None])[0],
+        callback_port=int(env.get("OIDC_CALLBACK_PORT", "33418")), role=env.get("OIDC_REQUIRED_ROLE"),
+        static_tokens=bool(env.get("MCP_TOKENS_FILE")))
+    return HTMLResponse(page, headers={
+        "cache-control": "public, max-age=300", "x-content-type-options": "nosniff",
+        "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"})
+
+
 # ---------------------------------------------------------------- HTTP auth
 PRM_PATH = "/.well-known/oauth-protected-resource"
 
@@ -1868,8 +1896,8 @@ class OIDCVerifier:
 
 
 class BearerAuth:
-    """ASGI middleware: every request except /healthz and the RFC 9728 metadata
-    needs Authorization: Bearer <token>, which is either a static token whose
+    """ASGI middleware: every request except /healthz, the install page and the
+    RFC 9728 metadata needs Authorization: Bearer <token>, which is either a static token whose
     sha256 is in MCP_TOKENS_FILE, or (with OIDC_ISSUER) a CERN SSO access token.
     Hashes, not tokens, sit on disk and in Vault, so reading the file does not
     let anyone in. The caller's name and the mechanism are logged per request; a
@@ -1878,6 +1906,7 @@ class BearerAuth:
     def __init__(self, app, path: str | None, anonymous: bool,
                  oidc: OIDCVerifier | None = None, public_url: str | None = None):
         self.app, self.path, self.anonymous, self.oidc = app, path, anonymous, oidc
+        self.public_url = public_url
         self._mtime, self._hashes = None, {}
         if oidc:
             from urllib.parse import urlsplit
@@ -1911,14 +1940,21 @@ class BearerAuth:
         await send({"type": "http.response.body", "body": body})
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope["path"] == "/healthz" or self.anonymous:
+        if scope["type"] != "http" or scope["path"] in ("/healthz", INSTALL_PATH) or self.anonymous:
             return await self.app(scope, receive, send)
+        headers = dict(scope["headers"])
+        if (scope["path"] == "/mcp" and scope["method"] == "GET" and b"authorization" not in headers
+                and b"text/html" in headers.get(b"accept", b"")):
+            # A browser opened the MCP URL itself (MCP clients ask for JSON or
+            # an event stream): show it how to connect.
+            where = (self.public_url.rstrip("/") + "/install" if self.public_url else INSTALL_PATH).encode()
+            return await self._send(send, 302, b"", [(b"location", where)])
         if self.oidc and scope["path"] in self.prm_paths:
             cors = [(b"access-control-allow-origin", b"*"), (b"access-control-allow-headers", b"*")]
             if scope["method"] == "OPTIONS":
                 return await self._send(send, 204, b"", cors)
             return await self._send(send, 200, self.prm, cors + [(b"cache-control", b"public, max-age=3600")])
-        auth = dict(scope["headers"]).get(b"authorization", b"").decode()
+        auth = headers.get(b"authorization", b"").decode()
         token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
         name, via, err = None, "token", AuthError(401, "missing or unknown bearer token")
         if token:
