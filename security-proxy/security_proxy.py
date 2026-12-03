@@ -1103,6 +1103,45 @@ def via_mounts(ctx: ssl.SSLContext) -> dict:
     return mounts
 
 
+#: True while http_client is the no-client-certificate fallback that
+#: _serve_without_client_cert() installs before the first JAliEn token.
+_client_is_fallback = False
+
+
+async def _install_client(ctx: ssl.SSLContext, *, fallback: bool = False) -> None:
+    """Make `ctx` the upstream TLS context, replacing (and closing) the old client."""
+    global ssl_ctx, http_client, _client_is_fallback
+    _client_is_fallback = fallback
+    old = http_client
+    ssl_ctx = ctx
+    http_client = httpx.AsyncClient(verify=ctx, timeout=300.0, mounts=via_mounts(ctx))
+    if old is not None:
+        await old.aclose()
+
+
+async def _serve_without_client_cert(why: str) -> None:
+    """With alien_token, serve upstreams without a client certificate until a token exists.
+
+    The token is only the client certificate for mTLS upstreams; most routes
+    (GitHub, S3, the AI gateways...) authenticate with injected headers and need
+    none. Holding EVERY route at 503 until the first mint succeeded meant one
+    unreachable or unauthorised jcentral -- aligpuci on 2026-12-03: first IPv6
+    timeouts, then HTTP 401 -- took the whole worker out, GitHub listing
+    included. The long-lived host certificate is still never presented
+    upstream: this context carries no client certificate at all, so an mTLS
+    route fails at its upstream until the token arrives, as it would anyway.
+
+    Only while NO token is held: once one is, a failed re-mint keeps it."""
+    if ALIEN_TOKEN_PEMS is not None or _client_is_fallback:
+        return
+    ctx = ssl.create_default_context(purpose=ssl.Purpose.SERVER_AUTH)
+    if APP_ARGS is not None and APP_ARGS.cafile:
+        ctx.load_verify_locations(cafile=APP_ARGS.cafile)
+    await _install_client(ctx, fallback=True)
+    print(f"alien token: {why}; serving upstreams without a client certificate "
+          "until one is minted", flush=True)
+
+
 async def rebuild_tls() -> bool:
     """(Re)build the SSL context + httpx client from the current cert source.
 
@@ -1112,10 +1151,11 @@ async def rebuild_tls() -> bool:
     With `alien_token` configured, the configured certificate is used only to mint a
     short-lived JAliEn token, and the *token* becomes the client certificate for
     upstream mTLS -- so the long-lived grid/host cert is never presented upstream."""
-    global ssl_ctx, http_client
     try:
         new_ctx = build_ssl_context(APP_ARGS)
     except SlotUnavailable:
+        if ALIEN_TOKEN:
+            await _serve_without_client_cert("the certificate slot is not provisioned yet")
         return False
     if ALIEN_TOKEN:
         try:
@@ -1124,6 +1164,7 @@ async def rebuild_tls() -> bool:
             # Keep any existing (still-valid) token in place rather than dropping to
             # an unauthenticated context.
             print(f"alien token: could not mint: {exc}", flush=True)
+            await _serve_without_client_cert("no JAliEn token yet")
             return False
         token_ctx = ssl.create_default_context(purpose=ssl.Purpose.SERVER_AUTH)
         if APP_ARGS.cafile:
@@ -1133,11 +1174,7 @@ async def rebuild_tls() -> bool:
         global ALIEN_TOKEN_PEMS
         ALIEN_TOKEN_PEMS = (cert_pem, key_pem)
         print(f"{time.strftime('%Y-%m-%d %H:%M')} - minted JAliEn token certificate", flush=True)
-    old = http_client
-    ssl_ctx = new_ctx
-    http_client = httpx.AsyncClient(verify=new_ctx, timeout=300.0, mounts=via_mounts(new_ctx))
-    if old is not None:
-        await old.aclose()
+    await _install_client(new_ctx)
     return True
 
 
