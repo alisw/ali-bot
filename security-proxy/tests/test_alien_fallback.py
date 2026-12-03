@@ -12,6 +12,8 @@ Now, while no token is held, the proxy serves upstreams with a context that
 verifies the server and carries NO client certificate -- never the long-lived
 host certificate -- and switches to the token context as soon as a mint
 succeeds. A failed re-mint with a token already held still keeps that token.
+The mint itself races IPv4 and IPv6 (happy eyeballs), so one dead address no
+longer uses up the whole open_timeout.
 """
 import asyncio
 import ssl
@@ -123,6 +125,36 @@ async def slot_not_provisioned_without_alien_token():
           sp.http_client is None, True)
 
 
+async def mint_races_addresses():
+    seen = {}
+
+    class FakeWS:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def send(self, data):
+            pass
+
+        async def recv(self):
+            return '{"results": [{"tokencert": "C", "tokenkey": "K"}]}'
+
+    def fake_connect(uri, **kwargs):
+        seen.update(kwargs)
+        return FakeWS()
+
+    real = sp.websockets.connect
+    sp.websockets.connect = fake_connect
+    try:
+        got = await sp.mint_alien_token(SOURCE_CTX)
+    finally:
+        sp.websockets.connect = real
+    check("the mint still returns the token", got, ("C", "K"))
+    check("the mint races IPv4 and IPv6", "happy_eyeballs_delay" in seen, True)
+
+
 def run():
     failures.clear()
     saved_mint = sp.mint_alien_token
@@ -132,6 +164,7 @@ def run():
     scenario(slot_not_provisioned)
     scenario(slot_not_provisioned_without_alien_token)
     sp.mint_alien_token = saved_mint
+    scenario(mint_races_addresses)
     return failures
 
 
