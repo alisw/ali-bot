@@ -1000,7 +1000,12 @@ async def mint_alien_token(source_ctx: ssl.SSLContext) -> tuple[str, str]:
     Returns (tokencert_pem, tokenkey_pem)."""
     endpoint = (ALIEN_TOKEN or {}).get("endpoint") or DEFAULT_ALIEN_ENDPOINT
     request = json.dumps({"command": "token", "options": ["-nomsg"]})
-    async with websockets.connect(endpoint, ssl=source_ctx) as ws:
+    # Happy eyeballs: race the addresses instead of trying them one by one.
+    # jcentral publishes ~12 IPv6 and ~17 IPv4 addresses and IPv6 sorts first;
+    # from aligpuci three of the IPv6 ones time out (2026-12-03), and taken in
+    # order a single dead one used up the whole open_timeout.
+    async with websockets.connect(endpoint, ssl=source_ctx,
+                                  happy_eyeballs_delay=0.25, interleave=1) as ws:
         await ws.send(request)
         reply = json.loads(await ws.recv())
     results = reply.get("results") or []
