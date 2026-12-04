@@ -9,6 +9,11 @@
 # `security-proxy-bootstrap` (which reads them as *you*, and pushes them to the daemon).
 # Safe to re-run. Config is installed root-owned: change it later with sudo + restart.
 set -euo pipefail
+# The daemon user must be able to read the code and run the venv's python. sudo
+# passes the caller's umask on; with 077 every file venv and pip created was
+# root-only, and launchd failed to spawn the daemon (EX_CONFIG). Files that must be
+# private get an explicit mode below.
+umask 022
 
 PROXY_USER=_securityproxy
 CLIENT_GROUP=_securityproxy_clients
@@ -258,6 +263,12 @@ fi
   --no-deps --no-build-isolation -e "$LIB"
 chown -R -h root:wheel "$LIB"
 find "$LIB" ! -type l -exec chmod go-w {} +
+# Fail here, not as a silent launchd spawn loop, if the daemon user cannot run it.
+if ! (cd "$LIB" && sudo -u "$PROXY_USER" "$LIB/venv/bin/python" -c 'import security_proxy') 2>/dev/null; then
+  echo "ERROR: $PROXY_USER cannot run $LIB/venv/bin/python or import security_proxy" >&2
+  echo "       (check the modes under $LIB/venv: they must be readable by others)" >&2
+  exit 1
+fi
 _assert_path "$LIB/security_proxy.py" file root wheel 0644
 _assert_path "$LIB/pyproject.toml" file root wheel 0644
 _assert_path "$LIB/requirements.lock" file root wheel 0644

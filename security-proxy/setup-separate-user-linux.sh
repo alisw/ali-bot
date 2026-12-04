@@ -16,6 +16,11 @@
 #   * GNU `stat -c` instead of BSD `stat -f`
 #   * NO macOS Keychain: bootstrap sources must be "command" (pass/secret-tool/op/...)
 set -euo pipefail
+# The daemon user must be able to read the code and run the venv's python. sudo
+# passes the caller's umask on; with 077 every file venv and pip created was
+# root-only, and launchd failed to spawn the daemon (EX_CONFIG). Files that must be
+# private get an explicit mode below.
+umask 022
 
 PROXY_USER=securityproxy
 PROXY_GROUP=securityproxy
