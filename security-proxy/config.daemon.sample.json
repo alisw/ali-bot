@@ -1,6 +1,5 @@
 {
-  "cert": "/usr/local/etc/security-proxy/usercert.pem",
-  "key": "/usr/local/etc/security-proxy/userkey.pem",
+  "cert": {"ingest": "grid-cert"},
   "cafile": "/usr/local/etc/security-proxy/cern-ca-bundle.pem",
 
   "agent_socket": "/usr/local/var/run/security-proxy/agent/agent.sock",

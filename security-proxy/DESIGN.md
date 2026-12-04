@@ -40,6 +40,18 @@ surface and give the assistant the **bare minimum**:
 - **Adding a route is a privilege grant** to everything that can reach the sockets —
   decide it deliberately, per service.
 
+## Identity routes and the JAliEn token — gated, not just routed
+
+The client certificate is itself a credential: every route presents it upstream, so a
+route to a service that can *issue* credentials from it hands out the identity, not just
+access. `/remote-mcp/` (WebSocket to alien.cern.ch) is such a route — a `token` command
+there mints a JAliEn token, i.e. a portable copy of the grid identity. Such routes carry
+an attended `gate`, and the token itself is minted only by `jalien_token_service`,
+behind its own gate, one token per human approval. The approval bounds *when* a token
+exists, not what its holder does with it afterwards: JAliEn user tokens cannot be scoped,
+only shortened (`-v`, whole days). That is the trade ktf chose (2026-12-04) in exchange
+for keeping the long-lived certificate off the disk of the user the assistant runs as.
+
 ## Secrets — pushed in, never on disk
 
 The proxy never reads secrets from disk or the Keychain. Real upstream secrets — and
