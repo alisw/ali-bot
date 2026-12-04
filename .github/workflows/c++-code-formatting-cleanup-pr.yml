@@ -1,0 +1,105 @@
+---
+name: C++ formatting cleanup PR
+
+'on':
+  workflow_call:
+    secrets:
+      alibuild_github_token:
+        required: true
+        description: >-
+          Token used to push to alibuild's fork and open the cleanup PR.
+
+permissions: {}
+
+jobs:
+  cleanup:
+    if: github.repository_owner == 'AliceO2Group'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: formatting-handoff
+          path: handoff
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Validate handoff
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          n=$(cat handoff/pr_number)
+          [[ "$n" =~ ^[0-9]+$ ]] || { echo "bad PR number"; exit 1; }
+          # Take everything else from the API, never from the artifact.
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$n" > pr.json
+          [ "$(jq -r .head.sha pr.json)" = "$RUN_HEAD_SHA" ] ||
+            { echo "stale run, skipping"; exit 0; }
+          {
+            echo "number=$n"
+            echo "head_sha=$RUN_HEAD_SHA"
+            echo "label=$(jq -r .head.label pr.json)"
+            echo "url=$(jq -r .html_url pr.json)"
+            echo "valid=true"
+          } >> "$GITHUB_OUTPUT"
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$n/files" --paginate \
+            --jq '.[].filename' > changed_files.txt
+
+      - uses: actions/checkout@v7          # base repo, default branch
+        if: steps.pr.outputs.valid == 'true'
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Build cleanup commit
+        id: commit
+        if: steps.pr.outputs.valid == 'true'
+        env:
+          N: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+        run: |
+          set -o pipefail
+          git config user.email 'alibuild@cern.ch'
+          git config user.name 'ALICE Action Bot'
+          echo cleanup_commit= >> "$GITHUB_OUTPUT"
+          [ -s handoff/cleanup.patch ] || exit 0
+          git fetch origin "refs/pull/$N/head"
+          git checkout --detach "$HEAD_SHA"
+          # The patch may only touch files the PR already touches,
+          # and never workflow files.
+          git apply --numstat handoff/cleanup.patch | cut -f3 | while read -r f; do
+            grep -qxF -- "$f" changed_files.txt && [[ "$f" != .github/* ]] ||
+              { echo "patch touches unexpected file: $f"; exit 1; }
+          done
+          git am --no-verify handoff/cleanup.patch
+          echo cleanup_commit=HEAD >> "$GITHUB_OUTPUT"
+
+      - name: Update cleanup branch
+        if: steps.pr.outputs.valid == 'true'
+        env:
+          REMOTE_URL: "https://alibuild:${{ secrets.alibuild_github_token }}@github.com/alibuild/${{ github.event.repository.name }}"
+          CLEANUP_COMMIT: ${{ steps.commit.outputs.cleanup_commit }}
+          N: ${{ steps.pr.outputs.number }}
+        run: git push -f "$REMOTE_URL" "$CLEANUP_COMMIT:refs/heads/alibot-cleanup-$N"
+
+      - name: Create pull request with formatting changes
+        uses: alisw/pull-request@v2
+        if: steps.pr.outputs.valid == 'true' && steps.commit.outputs.cleanup_commit != ''
+        with:
+          source_branch: 'alibuild:alibot-cleanup-${{ steps.pr.outputs.number }}'
+          destination_branch: ${{ steps.pr.outputs.label }}
+          github_token: ${{ secrets.alibuild_github_token }}
+          pr_title: >-
+            Please consider the following formatting changes to
+            #${{ steps.pr.outputs.number }}
+          pr_body: >-
+            Your PR ${{ steps.pr.outputs.url }} cannot be merged as is. You should
+            either run `clang-format` yourself and update the pull request, or merge
+            this PR in yours.
+
+            You can find the AliceO2 coding conventions at
+            <https://github.com/AliceO2Group/CodingGuidelines>.
+        continue-on-error: true

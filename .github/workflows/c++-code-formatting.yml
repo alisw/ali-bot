@@ -1,17 +1,8 @@
 ---
 name: C++ code formatting reusable workflow
 
-'on':
-  workflow_call:
-    secrets:
-      alibuild_github_token:
-        required: true
-        description: >-
-          The GitHub token to use to push commits to alibuild's repo. This is
-          used for automatic cleanup PRs containing fixes from clang-format.
+'on': [workflow_call]
 
-# For sensitive actions (e.g. pushing to cleanup branches), we use a
-# manually-specified token (secrets.alibuild_github_token).
 permissions: {}
 
 env:
@@ -40,7 +31,6 @@ jobs:
           # PR diverged. We're fetching everything here, as we don't know how
           # many commits back that point is.
           fetch-depth: 0
-          allow-unsafe-pr-checkout: true # needed for pull_request_target
 
       - name: Install prerequisites
         env:
@@ -101,11 +91,12 @@ jobs:
           git-clang-format --commit "$base_commit" --style file "${commit_files[@]}" || git add -u
 
           if git diff --staged --exit-code; then
-            echo cleanup_commit= >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           git commit -am 'Please consider the following formatting changes'
+          mkdir -p handoff
+          git format-patch -1 --stdout > handoff/cleanup.patch
           cat << EOF >> "$GITHUB_STEP_SUMMARY"
           # clang-format failed
 
@@ -120,38 +111,20 @@ jobs:
 
           Opening a PR to your branch with the fixes.
           EOF
-          echo cleanup_commit=HEAD >> "$GITHUB_OUTPUT"
           exit 1
 
-      - name: Update cleanup branch
-        # Run this even if clang-format fails (i.e. finds formatting issues).
-        if: ${{ (success() || failure()) && github.event.repository.owner.login == 'AliceO2Group' }}
-        env:
-          REMOTE_URL: "https://alibuild:${{ secrets.alibuild_github_token }}@\
-            github.com/alibuild/${{ github.event.repository.name }}"
-          # An empty CLEANUP_COMMIT means delete the branch.
-          CLEANUP_COMMIT: ${{ steps.clang_format.outputs.cleanup_commit }}
+      # Always upload, even when there is no patch, so the privileged
+      # workflow knows to delete a stale cleanup branch.
+      - name: Save PR number and patch
+        if: ${{ !cancelled() }}
         run: |
-          git push -f "$REMOTE_URL" "$CLEANUP_COMMIT:refs/heads/alibot-cleanup-$PR_NUMBER"
-
-      - name: Create pull request with formatting changes
-        uses: alisw/pull-request@v2
-        # Run this even if clang-format fails (i.e. finds formatting issues).
-        if: ${{ (success() || failure()) && github.event.repository.owner.login == 'AliceO2Group' }}
+          mkdir -p handoff
+          echo "$PR_NUMBER" > handoff/pr_number
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
         with:
-          source_branch: 'alibuild:alibot-cleanup-${{ github.event.pull_request.number }}'
-          destination_branch: '${{ github.event.pull_request.head.label }}'
-          github_token: ${{ secrets.alibuild_github_token }}
-          pr_title: >-
-            Please consider the following formatting changes to
-            #${{ github.event.pull_request.number }}
-          pr_body: >-
-            Your PR ${{ github.event.pull_request.html_url }} cannot be merged as is. You should either run `clang-format`
-            yourself and update the pull request, or merge this PR in yours.
-
-            You can find the AliceO2 coding conventions at
-            <https://github.com/AliceO2Group/CodingGuidelines>.
-        continue-on-error: true  # We do not create PRs if the branch is not there.
+          name: formatting-handoff
+          path: handoff/
 
   copyright:
     name: copyright headers
@@ -167,7 +140,6 @@ jobs:
           # PR diverged. We're fetching everything here, as we don't know how
           # many commits back that point is.
           fetch-depth: 0
-          allow-unsafe-pr-checkout: true # needed for pull_request_target
 
       # Fetch the PR's base branch to find the common ancestor.
       - name: Update PR branch
@@ -262,7 +234,6 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-          allow-unsafe-pr-checkout: true # needed for pull_request_target
 
       - name: Check for incorrect line endings
         run: |
@@ -323,7 +294,6 @@ jobs:
           # PR diverged. We're fetching everything here, as we don't know how
           # many commits back that point is.
           fetch-depth: 0
-          allow-unsafe-pr-checkout: true # needed for pull_request_target
 
       # Fetch the PR's base branch to find the common ancestor.
       - name: Update PR branch
@@ -407,7 +377,6 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-          allow-unsafe-pr-checkout: true # needed for pull_request_target
 
       - name: Run pragma check
         run: |
