@@ -71,6 +71,11 @@ class Route:
     via: str | None = None
     via_connect_timeout: float = 0.5  # the direct attempt's connect timeout, when `via` is set
     via_recheck: float = 300.0  # after a direct failure, use `via` this long before trying direct again
+    # An attended slot that must be armed (`security-proxy-unlock <gate>`) for the
+    # route to serve at all. For routes whose risk is the client certificate itself
+    # (e.g. a WebSocket to AliEn that carries the grid identity) rather than an
+    # injected secret: the slot's value is never sent anywhere, only its window counts.
+    gate: str | None = None
 
 
 @dataclass(frozen=True)
@@ -146,6 +151,16 @@ ALIEN_TOKEN: dict | None = None
 #: source certificate never leaves the proxy.
 ALIEN_TOKEN_PEMS: tuple[str, str] | None = None
 DEFAULT_ALIEN_ENDPOINT = "wss://alice-jcentral.cern.ch:8097/websocket/json"
+#: Attended, on-demand JAliEn token for a person (not the CI handout above):
+#: {"gate": <attended slot>, "endpoint": wss, "validity_days": N}. Each request on
+#: the agent socket for "jalien-token" needs the gate armed by
+#: `security-proxy-unlock <gate>` (password/Touch ID), costs one of its uses, and
+#: mints a FRESH token from the grid certificate. The long-lived certificate then
+#: needs to exist nowhere but the Keychain and this process.
+JALIEN_SERVICE: dict | None = None
+#: JAliEn's `token -v` is in whole days; 0 means the server default (2 days for a
+#: request above the type's maximum, else the type's maximum: 31 for user tokens).
+DEFAULT_JALIEN_SERVICE_VALIDITY_DAYS = 1
 DEFAULT_ALIEN_REFRESH_SECONDS = 43200  # 12h; tokens are typically valid ~24h
 #: Retry bounds for when there is NO token yet. A failed refresh is harmless --
 #: the previous token stays in place -- but a failed FIRST mint leaves the proxy
@@ -486,6 +501,13 @@ def sweep_attended_slots() -> None:
             slot_wipe(slot, "ttl expired")
 
 
+def require_gate(route: Route) -> None:
+    """Raise SlotUnavailable (403 + unlock hint) unless the route's attended gate is
+    armed. Each call is a request against the gate and spends one of its uses."""
+    if route.gate and slot_get(route.gate) is None:
+        raise SlotUnavailable(route.gate)
+
+
 def resolve_ingest_headers(route: Route) -> dict:
     """Map each of the route's ingest headers to its current slot value.
 
@@ -777,18 +799,19 @@ def parse_keychain_identities(output: str) -> list[KeychainIdentity]:
     return identities
 
 
-def list_keychain_identities() -> list[KeychainIdentity]:
+def list_keychain_identities(keychain: str | None = None) -> list[KeychainIdentity]:
     result = subprocess.run(
-        ["security", "find-identity", "-v"],
+        ["security", "find-identity", "-v"] + ([str(Path(keychain).expanduser())] if keychain else []),
         check=True, capture_output=True, text=True,
     )
     return parse_keychain_identities(result.stdout)
 
 
 def resolve_keychain_identity(identity: str,
-                              identities: list[KeychainIdentity] | None = None) -> KeychainIdentity:
+                              identities: list[KeychainIdentity] | None = None,
+                              keychain: str | None = None) -> KeychainIdentity:
     """Resolve a user-provided identity name or SHA-1 fingerprint to exactly one identity."""
-    identities = identities if identities is not None else list_keychain_identities()
+    identities = identities if identities is not None else list_keychain_identities(keychain)
     wanted = identity.strip()
     wanted_sha1 = wanted.replace(":", "").upper()
     if re.fullmatch(r"[0-9A-F]{40}", wanted_sha1):
@@ -839,23 +862,35 @@ def _load_identity_export(pem_data: bytes):
     return certs, keys
 
 
-def export_keychain_identity(identity: str, output_p12: Path, password: str) -> None:
-    """Export exactly one certificate + key from the macOS Keychain to a PKCS12 file."""
+def export_keychain_identity(identity: str, output_p12: Path, password: str,
+                             keychain: str | None = None) -> None:
+    """Export exactly one certificate + key from the macOS Keychain to a PKCS12 file.
+
+    `security export -t identities` has no per-item filter: it exports every
+    identity it can see, and fails as a whole if any one of them has a
+    non-extractable key (a configuration-profile or Apple Development identity in
+    the login keychain is enough). `keychain` restricts both the lookup and the
+    export to one keychain file, e.g. a dedicated one holding only the grid cert."""
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.serialization import BestAvailableEncryption
     from cryptography.hazmat.primitives.serialization.pkcs12 import serialize_key_and_certificates
 
-    selected = resolve_keychain_identity(identity)
+    selected = resolve_keychain_identity(identity, keychain=keychain)
     export_password = os.urandom(16).hex()
     tmp_dir = Path(tempfile.mkdtemp(prefix="security-proxy-keychain-"))
     tmp_dir.chmod(0o700)
     all_p12 = tmp_dir / "all-identities.p12"
     try:
-        subprocess.run(
-            ["security", "export", "-t", "identities", "-f", "pkcs12",
-             "-P", export_password, "-o", str(all_p12)],
-            check=True, capture_output=True,
+        exported = subprocess.run(
+            ["security", "export"]
+            + (["-k", str(Path(keychain).expanduser())] if keychain else [])
+            + ["-t", "identities", "-f", "pkcs12", "-P", export_password, "-o", str(all_p12)],
+            capture_output=True, text=True,
         )
+        if exported.returncode != 0:
+            # Not CalledProcessError: its message is the argv, export password included.
+            raise RuntimeError("`security export -t identities` failed (exit "
+                               f"{exported.returncode}): {exported.stderr.strip() or 'no message'}")
         all_p12.chmod(0o600)
         unpacked = subprocess.run(
             ["/usr/bin/openssl", "pkcs12", "-in", str(all_p12), "-passin", f"pass:{export_password}",
@@ -923,11 +958,8 @@ def build_ssl_context(args) -> ssl.SSLContext:
         p12_password = (args.p12_password or "").encode()
         _load_p12_into_context(ssl_ctx, p12_path, p12_password)
     elif args.keychain_identity:
-        p12_password = os.urandom(16).hex()
-        p12_path = Path.home() / ".globus" / "security-proxy-keychain.p12"
-        export_keychain_identity(args.keychain_identity, p12_path, p12_password)
-        _load_p12_into_context(ssl_ctx, p12_path, p12_password.encode())
-        p12_path.unlink()
+        # The p12 and the key PEM only ever live in 0700 temp dirs, removed even on error.
+        _load_pem_into_context(ssl_ctx, _export_identity_pem(args.keychain_identity), None)
     else:
         ssl_ctx.load_cert_chain(certfile=args.cert, keyfile=args.key)
 
@@ -942,26 +974,13 @@ def _load_p12_into_context(ssl_ctx: ssl.SSLContext, p12_path: Path, password: by
     p12_data = p12_path.read_bytes()
     private_key, certificate, chain = load_key_and_certificates(p12_data, password or None)
 
-    tmp_dir = Path(tempfile.mkdtemp(prefix="security-proxy-"))
-    cert_pem = tmp_dir / "cert.pem"
-    key_pem = tmp_dir / "key.pem"
-
     cert_bytes = certificate.public_bytes(ser.Encoding.PEM)
     if chain:
         for ca_cert in chain:
             cert_bytes += ca_cert.public_bytes(ser.Encoding.PEM)
-    cert_pem.write_bytes(cert_bytes)
-    cert_pem.chmod(0o600)
-
     key_bytes = private_key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption())
-    key_pem.write_bytes(key_bytes)
-    key_pem.chmod(0o600)
-
-    ssl_ctx.load_cert_chain(certfile=str(cert_pem), keyfile=str(key_pem))
-
-    key_pem.unlink()
-    cert_pem.unlink()
-    tmp_dir.rmdir()
+    # Temp files removed even when loading fails (the key is unencrypted there).
+    _load_pem_into_context(ssl_ctx, cert_bytes.decode(), key_bytes.decode())
 
 
 def _load_pem_into_context(ssl_ctx: ssl.SSLContext, cert_pem: str, key_pem: str | None) -> None:
@@ -987,7 +1006,8 @@ def _load_pem_into_context(ssl_ctx: ssl.SSLContext, cert_pem: str, key_pem: str 
         tmp_dir.rmdir()
 
 
-async def mint_alien_token(source_ctx: ssl.SSLContext) -> tuple[str, str]:
+async def mint_alien_token(source_ctx: ssl.SSLContext, endpoint: str | None = None,
+                           options: list[str] | None = None) -> tuple[str, str]:
     """Obtain a short-lived JAliEn token certificate + key, authenticating with the
     grid/host certificate in `source_ctx`.
 
@@ -997,9 +1017,11 @@ async def mint_alien_token(source_ctx: ssl.SSLContext) -> tuple[str, str]:
     Protocol (alienpy: wb_api.py `token()` / tools_nowb.py `CreateJsonCommand`):
         -> {"command": "token", "options": ["-nomsg"]}
         <- {"results": [{"tokencert": "<PEM>", "tokenkey": "<PEM>"}]}
+    `endpoint` and `options` default to the global alien_token mode's (no validity
+    option: the server's default for user tokens, which is its maximum).
     Returns (tokencert_pem, tokenkey_pem)."""
-    endpoint = (ALIEN_TOKEN or {}).get("endpoint") or DEFAULT_ALIEN_ENDPOINT
-    request = json.dumps({"command": "token", "options": ["-nomsg"]})
+    endpoint = endpoint or (ALIEN_TOKEN or {}).get("endpoint") or DEFAULT_ALIEN_ENDPOINT
+    request = json.dumps({"command": "token", "options": options or ["-nomsg"]})
     # Happy eyeballs: race the addresses instead of trying them one by one.
     # jcentral publishes ~12 IPv6 and ~17 IPv4 addresses and IPv6 sorts first;
     # from aligpuci three of the IPv6 ones time out (2026-12-03), and taken in
@@ -1252,6 +1274,12 @@ async def ws_proxy(ws: WebSocket, path: str):
             raise WebSocketDisconnect(code=4001, reason="Invalid token")
     if not route.websocket:
         raise WebSocketDisconnect(code=4000, reason="Route does not support WebSocket")
+    # 4003 is this proxy's WebSocket "forbidden" (HTTP 403): the route's attended gate
+    # is locked, so the grid identity it carries is not on offer.
+    try:
+        require_gate(route)
+    except SlotUnavailable as e:
+        raise WebSocketDisconnect(code=4003, reason=e.detail[:120])
     if ssl_ctx is None:
         raise WebSocketDisconnect(code=4003, reason="TLS certificate not provisioned")
 
@@ -1646,6 +1674,10 @@ async def proxy(path: str, request: Request):
                  if route.s3_sign else presented_token(request.headers, route))
     if not gate_ok(presented, route.name):
         raise HTTPException(status_code=401, detail="Invalid token")
+    try:
+        require_gate(route)
+    except SlotUnavailable as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)
     # Local signing terminates here -- no upstream, so it needs no TLS client cert.
     if route.sign:
         return await proxy_sign(path, request, route)
@@ -1834,6 +1866,55 @@ async def run_ingest(socket_path: Path, socket_gid: int | None = None):
 JALIEN_TOKEN_SERVICE = "jalien-token"
 
 
+def _token_facts(cert_pem: str) -> tuple[str, str]:
+    """(subject, notAfter ISO-8601 UTC) of a token certificate, for the log and reply."""
+    from cryptography import x509
+    cert = x509.load_pem_x509_certificate(cert_pem.encode())
+    not_after = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after
+    return cert.subject.rfc4514_string(), not_after.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+async def attended_jalien_token() -> dict:
+    """The attended "jalien-token" service: mint a fresh token, if the human allowed it.
+
+    The gate check comes first and spends a use even if the mint then fails -- a
+    window must never be reusable by retrying. The grid certificate context is built
+    fresh (not the global alien_token one), so this works whether or not the proxy
+    presents the certificate or a token upstream. The log line has the subject and
+    expiry, never a PEM."""
+    gate = JALIEN_SERVICE["gate"]
+    if slot_get(gate) is None:
+        return {"error": f"jalien-token is attended: {slot_unavailable_detail(gate)}"}
+    try:
+        ctx = build_ssl_context(APP_ARGS)
+    except SlotUnavailable as e:
+        return {"error": f"grid certificate not provisioned (slot '{e.slot}'): run security-proxy-bootstrap"}
+    except Exception as exc:
+        return {"error": f"grid certificate unusable: {exc}"}
+    options = ["-nomsg"]
+    if JALIEN_SERVICE["validity_days"]:
+        options += ["-v", str(JALIEN_SERVICE["validity_days"])]
+    try:
+        cert_pem, key_pem = await mint_alien_token(ctx, JALIEN_SERVICE["endpoint"], options)
+        subject, not_after = _token_facts(cert_pem)
+    except Exception as exc:
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} - attended jalien-token: mint failed: {exc}",
+              flush=True)
+        return {"error": f"mint failed: {exc}"}
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} - attended jalien-token: minted for {subject}, "
+          f"valid until {not_after}", flush=True)
+    return {"tokencert": cert_pem, "tokenkey": key_pem, "notAfter": not_after, "subject": subject}
+
+
+async def agent_reply(service: str, known: set[str]) -> dict:
+    """agent_response(), with the attended mint when it is configured: then the
+    reserved name means "mint me one, if the gate is open", never the ungated
+    handout of the proxy's own token."""
+    if service == JALIEN_TOKEN_SERVICE and JALIEN_SERVICE:
+        return await attended_jalien_token()
+    return agent_response(service, known)
+
+
 def agent_response(service: str, known: set[str]) -> dict:
     """One agent request -> one JSON-able reply. Pure, so it can be tested."""
     if service == JALIEN_TOKEN_SERVICE:
@@ -1861,7 +1942,7 @@ async def run_agent(socket_path: Path, socket_gid: int | None = None):
     async def handle(reader, writer):
         try:
             service = (await reader.readline()).decode().strip()
-            resp = agent_response(service, known)
+            resp = await agent_reply(service, known)
             writer.write((json.dumps(resp) + "\n").encode())
             await writer.drain()
         except Exception:
@@ -1933,6 +2014,9 @@ async def serve(args, log_config, agent_path: Path, ingest_path: Path, rotation:
         if r.sign:
             slots.add(r.sign["key_slot"])
     slots |= {s for s in (CERT_SLOT, KEY_SLOT) if s}
+    slots |= {r.gate for r in ROUTES if r.gate}
+    if JALIEN_SERVICE:
+        slots.add(JALIEN_SERVICE["gate"])
     if slots - set(ATTENDED):
         print(f"  secret slots awaiting provisioning: {sorted(slots - set(ATTENDED))}", flush=True)
     for slot in sorted(slots & set(ATTENDED)):
@@ -2079,6 +2163,68 @@ def token_main(argv=None) -> None:
                  "(use --port/--addr for connection info)")
     else:
         print(data["token"])
+
+
+def write_token_files(directory: Path, cert_pem: str, key_pem: str, uid: int | None = None) -> tuple[Path, Path]:
+    """Install a JAliEn token where JAliEn-ROOT / alienpy look for it:
+    <dir>/tokencert_<uid>.pem and tokenkey_<uid>.pem, mode 0400.
+
+    Each file is created under a fresh temporary name with O_EXCL and mode 0400 (so
+    it is never readable by others, not even for a moment), then renamed over the
+    old one, so a reader never sees half a key."""
+    uid = os.getuid() if uid is None else uid
+    out = []
+    for name, pem in (("tokencert", cert_pem), ("tokenkey", key_pem)):
+        final = directory / f"{name}_{uid}.pem"
+        tmp = directory / f".{name}_{uid}.pem.{secrets.token_hex(6)}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(pem)
+            os.replace(tmp, final)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        out.append(final)
+    return out[0], out[1]
+
+
+def alien_token_main(argv=None) -> None:
+    """`security-proxy-alien-token` -- get a fresh JAliEn token from the proxy.
+
+    The proxy mints it from the grid certificate it holds, only inside a window the
+    human opened with `security-proxy-unlock jalien-token` (password/Touch ID), so no
+    grid certificate needs to exist on this disk. Replaces `alien-token-init`."""
+    ap = argparse.ArgumentParser(
+        prog="security-proxy-alien-token",
+        description="Mint a JAliEn token through the security proxy (attended: run "
+                    "`security-proxy-unlock jalien-token` first) and install it, or "
+                    "stream it to another program.")
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--install", action="store_true",
+                   help="write tokencert_<uid>.pem / tokenkey_<uid>.pem (0400) into --dir")
+    g.add_argument("--stream", action="store_true",
+                   help="write the reply as one JSON line on stdout, for a pipe (e.g. to ssh); "
+                        "refused when stdout is a terminal")
+    ap.add_argument("--dir", default=None, help="for --install (default: $TMPDIR, else /tmp)")
+    ap.add_argument("--socket", default=None, help=f"agent socket (default {DEFAULT_AGENT_SOCKET})")
+    a = ap.parse_args(argv)
+    if a.stream and sys.stdout.isatty():
+        sys.exit("--stream would print the token key on the terminal; pipe it somewhere")
+    data = fetch_from_agent(Path(a.socket or DEFAULT_AGENT_SOCKET).expanduser(), JALIEN_TOKEN_SERVICE)
+    if "error" in data:
+        sys.exit(data["error"])
+    if not data.get("tokencert") or not data.get("tokenkey"):
+        sys.exit("the proxy returned no token")
+    facts = f"{data.get('subject', '?')}, valid until {data.get('notAfter', '?')}"
+    if a.stream:
+        sys.stdout.write(json.dumps(data) + "\n")
+        sys.stdout.flush()
+        print(f"token streamed: {facts}", file=sys.stderr)
+        return
+    directory = Path(a.dir or os.environ.get("TMPDIR") or "/tmp").expanduser()
+    cert, key = write_token_files(directory, data["tokencert"], data["tokenkey"])
+    print(f"installed {cert} and {key}: {facts}")
 
 
 def mail_token_main(argv=None) -> None:
@@ -2321,7 +2467,7 @@ def _identity_from_cert(path: Path) -> str:
     return cert.fingerprint(hashes.SHA1()).hex().upper()
 
 
-def _export_identity_pem(identity: str) -> str:
+def _export_identity_pem(identity: str, keychain: str | None = None) -> str:
     """Export a macOS Keychain identity (grid cert + key) as one combined PEM string.
 
     Reuses the same p12 export + cryptography conversion the proxy's own
@@ -2333,7 +2479,7 @@ def _export_identity_pem(identity: str) -> str:
     tmp_dir = Path(tempfile.mkdtemp(prefix="security-proxy-"))
     p12 = tmp_dir / "identity.p12"
     try:
-        export_keychain_identity(identity, p12, password)
+        export_keychain_identity(identity, p12, password, keychain)
         key, cert, chain = load_key_and_certificates(p12.read_bytes(), password.encode())
     finally:
         p12.unlink(missing_ok=True)
@@ -2391,6 +2537,8 @@ def _resolve_source(source: dict, agent_socket: Path | None = None) -> str | Non
       {"keychain": "<account>"}                       a generic password, default service
       {"keychain": {"service","account","keychain"}}  ... explicit item / keychain file
       {"keychain_identity": "<name>"}                 a cert identity -> combined PEM
+      {"keychain_identity": "<name>", "keychain_file": "<path>"}  ... looked up and
+                                                      exported from that keychain only
       {"keychain_identity": "<cert path>"}            ... same, identity picked by
                                                       the certificate's fingerprint
       {"file": "<path>"} or {"file": [paths...]}      file contents, concatenated
@@ -2419,7 +2567,7 @@ def _resolve_source(source: dict, agent_socket: Path | None = None) -> str | Non
         candidate = Path(want).expanduser()
         if candidate.is_file():
             want = _identity_from_cert(candidate)
-        return _export_identity_pem(want)
+        return _export_identity_pem(want, source.get("keychain_file"))
     if kind == "file":
         paths = source["file"]
         if isinstance(paths, str):
@@ -2587,12 +2735,13 @@ def unlock_main(argv=None) -> None:
 
 def main():
     dispatch = {"token": token_main, "push": push_main, "bootstrap": bootstrap_main,
-                "unlock": unlock_main, "mail-token": mail_token_main,
+                "unlock": unlock_main, "alien-token": alien_token_main,
+                "mail-token": mail_token_main,
                 "device-authorize": device_authorize_main}
     if len(sys.argv) > 1 and sys.argv[1] in dispatch:
         return dispatch[sys.argv[1]](sys.argv[2:])
 
-    global ROUTES, AGENT_SOCKET_GID, INGEST_SOCKET_GID, CERT_SLOT, KEY_SLOT, ALIEN_TOKEN
+    global ROUTES, AGENT_SOCKET_GID, INGEST_SOCKET_GID, CERT_SLOT, KEY_SLOT, ALIEN_TOKEN, JALIEN_SERVICE
 
     parser = argparse.ArgumentParser(
         description="Credential proxy for ALICE services",
@@ -2610,8 +2759,7 @@ Config file example (JSON):
        "websocket": true, "auth_header": "X-Nomad-Token",
        "inject_headers": {"X-Nomad-Token": {"ingest": "nomad"}}}
     ],
-    "cert": "~/.globus/usercert.pem",
-    "key": "~/.globus/userkey.pem",
+    "cert": {"ingest": "grid-cert"},
     "cafile": "/etc/ssl/certs/ca-bundle.crt",
     "agent_socket": "~/.security-proxy/agent.sock",
     "ingest_socket": "~/.security-proxy/ingest.sock",
@@ -2757,7 +2905,8 @@ slot is filled. Push secrets in with either:
   security-proxy-bootstrap                           # fill all slots from a config
 The bootstrap config (~/.security-proxy-bootstrap.json) maps each slot to a source:
   {"nomad":     {"keychain": {"service": "security-proxy", "account": "alinomad.cern.ch"}},
-   "grid-cert": {"keychain_identity": "~/.globus/usercert.pem"},
+   "grid-cert": {"keychain_identity": "<identity name or SHA-1>",
+                 "keychain_file": "~/Library/Keychains/security-proxy.keychain-db"},
    "gitlab":    {"vault": {"path": "kv/data/ci", "field": "gitlab_pass"}},
    "mail":      {"device_authorize": {"provider": "microsoft", "client_id": "...",
                                       "scope": "... offline_access", "account": "me@x"}}}
@@ -3035,6 +3184,9 @@ browser/curl access. Header-matched routes take precedence over prefix routes.
                 parser.error(f"Route 'via' must be a URL starting with one of {', '.join(VIA_SCHEMES)}")
             if route_is_websocket:
                 parser.error("Route 'via' is not supported on websocket routes")
+        gate = r.get("gate")
+        if gate is not None and (not isinstance(gate, str) or not gate):
+            parser.error("Route 'gate' must be the name of an attended slot")
         via_timing = {}
         for key, default in (("via_connect_timeout", 0.5), ("via_recheck", 300.0)):
             value = r.get(key, default)
@@ -3056,6 +3208,7 @@ browser/curl access. Header-matched routes take precedence over prefix routes.
             allow_cookies=allow_cookies,
             user_agent=user_agent,
             via=via,
+            gate=gate,
             **via_timing,
         ))
     # Service names must be unique, else gate tokens would be ambiguous
@@ -3108,6 +3261,29 @@ browser/curl access. Header-matched routes take precedence over prefix routes.
                 parser.error(f"attended_slots['{slot}'] must set 'ttl' or 'max_uses': a window "
                              "that never closes is not attended")
             ATTENDED[slot] = {"ttl": ttl, "max_uses": uses}
+
+    # A gate that is not an attended slot would be a plain slot: filled by bootstrap
+    # and resident, i.e. no gate at all. Refuse it rather than silently open the route.
+    for route in ROUTES:
+        if route.gate and route.gate not in ATTENDED:
+            parser.error(f"route '{route.name}': gate '{route.gate}' must be listed in "
+                         "'attended_slots'")
+
+    svc_cfg = config.get("jalien_token_service")
+    if svc_cfg is not None:
+        if not isinstance(svc_cfg, dict):
+            parser.error("'jalien_token_service' must be an object")
+        gate = svc_cfg.get("gate", JALIEN_TOKEN_SERVICE)
+        if not isinstance(gate, str) or gate not in ATTENDED:
+            parser.error("jalien_token_service['gate'] must name a slot in 'attended_slots' "
+                         "(an ungated mint would hand the grid identity to any local client)")
+        endpoint = svc_cfg.get("endpoint") or DEFAULT_ALIEN_ENDPOINT
+        validate_absolute_url(parser, endpoint, "jalien_token_service['endpoint']", {"wss"})
+        days = svc_cfg.get("validity_days", DEFAULT_JALIEN_SERVICE_VALIDITY_DAYS)
+        if isinstance(days, bool) or not isinstance(days, int) or days < 0:
+            parser.error("jalien_token_service['validity_days'] must be a non-negative integer "
+                         "(whole days, JAliEn's `token -v`; 0 = server default)")
+        JALIEN_SERVICE = {"gate": gate, "endpoint": endpoint, "validity_days": days}
 
     rotate_master()  # seed the initial gate secret before serving
     agent_path = Path(config.get("agent_socket", DEFAULT_AGENT_SOCKET)).expanduser()

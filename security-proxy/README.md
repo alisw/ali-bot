@@ -46,6 +46,10 @@ failure. They pin the security-relevant behaviour rather than the plumbing:
 - `test_attended.py` — an attended secret is absent outside a window a human opened: use
   budget, TTL, the sweeper that drops an untouched value on time, and the 403-vs-503
   split that tells a caller which fault it hit.
+- `test_attended_jalien_token.py` — the attended JAliEn mint: nothing minted while the
+  gate is closed, exactly one fresh mint (grid-cert context, configured endpoint, `-v`)
+  per window, a failed mint still spends it, the CI handout unchanged when the service
+  is not configured; a gated route (`remote-mcp`) answers 403 / closes 4003 while closed.
 - `test_sources.py` — bootstrap sources stay declarative; the removed `command` kind
   stays rejected, with a hint pointing at `file` / `vault` / `device_authorize`.
 
@@ -60,8 +64,7 @@ for the full schema). Minimal example:
 
 ```json
 {
-  "cert": "~/.globus/usercert.pem",
-  "key": "~/.globus/userkey.pem",
+  "cert": {"ingest": "grid-cert"},
   "cafile": "~/.globus/cern-ca-bundle.pem",
   "routes": [
     {"prefix": "/ccdb/", "upstream": "https://alice-ccdb.cern.ch"},
@@ -130,7 +133,8 @@ command to run:
 ```json
 {
   "nomad": {"keychain": {"service": "security-proxy", "account": "alinomad.cern.ch"}},
-  "grid-cert": {"file": ["~/.globus/usercert.pem", "~/.globus/userkey.pem"]},
+  "grid-cert": {"keychain_identity": "<identity name or SHA-1>",
+                "keychain_file": "~/Library/Keychains/security-proxy.keychain-db"},
   "gitlab": {"vault": {"path": "kv/data/ci", "field": "gitlab_pass"}}
 }
 ```
@@ -203,6 +207,79 @@ The gate is only as strong as the prompt — a GUI password dialog is in princip
 spoofable by other code running as you. A Secure Enclave helper (a slot source that
 signs a challenge under `.biometryCurrentSet`) would close that gap; the
 `security-proxy-unlock` front door is unchanged if you swap one in later.
+
+### Attended gates: routes and the JAliEn token
+
+Some routes carry no injected secret at all and still hand out your identity: the
+client certificate the proxy presents upstream *is* the credential. `/remote-mcp/`
+(a WebSocket to `wss://alien.cern.ch`) is one: anything that can fetch its gate token
+can talk to AliEn as you, and a single `{"command": "token"}` there would mint a
+token. Such a route takes a `"gate"`, an attended slot that must be armed for the route
+to serve at all (403 over HTTP, close 4003 on a WebSocket). The slot's value is never
+sent anywhere; only its window counts. A gate missing from `attended_slots` is a
+config error, not an open route.
+
+```json
+"attended_slots": {"remote-mcp": {"ttl": 900}, "jalien-token": {"ttl": 120, "max_uses": 1}},
+"jalien_token_service": {"gate": "jalien-token", "validity_days": 1},
+"routes": [{"prefix": "/remote-mcp/", "upstream": "wss://alien.cern.ch",
+            "websocket": true, "gate": "remote-mcp"}]
+```
+
+`jalien_token_service` replaces `alien-token-init` for a person: each agent-socket
+request for the reserved service `jalien-token` mints a **fresh** token from the grid
+certificate the proxy holds (`token -nomsg -v <validity_days>` to JCentral; JAliEn's
+validity is in whole days, and without `-v` a user token is valid for the type's
+maximum, 31 days), only while the gate is armed, one use each — a failed mint spends
+the use too. The log records subject and expiry, never a PEM. Without this block the
+reserved name keeps its CI meaning (the ungated handout of the token the global
+`alien_token` mode mints), so never configure `alien_token` on a machine where that
+would expose a person's identity.
+
+Clients:
+
+```bash
+security-proxy-unlock jalien-token                  # Touch ID; 1 mint within 120 s
+security-proxy-alien-token --install                # -> $TMPDIR/token{cert,key}_<uid>.pem, 0400
+security-proxy-alien-token --stream | ssh host ...  # one JSON line for a pipe; refuses a tty
+```
+
+The gate value is any random string in the locked keychain (it only proves the
+prompt was answered):
+
+```bash
+openssl rand -hex 32 | ./add-keychain-secret.sh -s security-proxy-gate -a jalien-token \
+    -k ~/Library/Keychains/security-proxy.keychain-db
+openssl rand -hex 32 | ./add-keychain-secret.sh -s security-proxy-gate -a remote-mcp \
+    -k ~/Library/Keychains/security-proxy.keychain-db
+```
+
+with, under `"attended"` in `~/.security-proxy-bootstrap.json`:
+
+```json
+"jalien-token": {"keychain": {"service": "security-proxy-gate", "account": "jalien-token",
+                              "keychain": "~/Library/Keychains/security-proxy.keychain-db"}},
+"remote-mcp":   {"keychain": {"service": "security-proxy-gate", "account": "remote-mcp",
+                              "keychain": "~/Library/Keychains/security-proxy.keychain-db"}}
+```
+
+**Retiring `~/.globus`.** With the mint in place the grid certificate needs to exist
+only in the Keychain and in the proxy's memory. Move the `grid-cert` slot's source from
+`{"file": ["~/.globus/usercert.pem", "~/.globus/userkey.pem"]}` to a
+`{"keychain_identity": "<identity name or SHA-1>"}`. The grid certificate is usually in
+the Keychain already (`security find-identity -v` lists it; compare its SHA-1 with
+`openssl x509 -noout -fingerprint -sha1 -in ~/.globus/usercert.pem`); import it only if
+it is missing. `security export` cannot select one identity: it exports every identity
+it can see and fails as a whole ("The contents of this item cannot be retrieved") if any
+of them is non-extractable, so keep the proxy's copy in its own keychain and name it with
+`"keychain_file"` (e.g. `security-proxy.keychain-db`: `security unlock-keychain`, `security
+import grid.p12 -k <that keychain>`, then `security lock-keychain`). After a renewal two identities share the name and the proxy refuses the
+ambiguous name, so delete the old one or give the SHA-1. Bootstrap,
+check a grid route (`/alimonitor/`) and `security-proxy-alien-token --install`, and only
+then remove the two files. What still reads them afterwards: `alien-token-init` /
+`alien.py token-init` (use `security-proxy-alien-token --install` instead), and tools
+that fall back to `~/.globus` when there is no token in `$TMPDIR` (JAliEn-ROOT, xrootd
+with the AliEn plugin) — they work on the installed token.
 
 ## S3 buckets (s3cmd)
 
@@ -358,11 +435,12 @@ proxy strips the reserved token entry before forwarding subprotocols upstream.
 
 ## Credential sources
 
-The grid certificate can come from PEM files (`cert`+`key`), a PKCS12 file
-(`p12`), or the macOS Keychain (`keychain_identity`). The Keychain option exports
-the matching identity name or SHA-1 fingerprint to
-`~/.globus/security-proxy-keychain.p12` at startup (0600), and fails if the
-selector is ambiguous.
+The grid certificate can come from an ingest slot (`"cert": {"ingest": "grid-cert"}`,
+pushed by bootstrap: the default, and the only one that keeps the key off the daemon's
+disk), PEM files (`cert`+`key`), a PKCS12 file (`p12`), or the macOS Keychain
+(`keychain_identity`, when the proxy runs as you). The Keychain option exports the
+identity matching the name or SHA-1 fingerprint at startup, through a 0700 temp
+directory removed even on error, and fails if the selector is ambiguous.
 
 ## Deploy with launchctl on macOS
 
@@ -411,23 +489,18 @@ sudo cp security_proxy.py pyproject.toml /usr/local/lib/security-proxy/
 sudo python3 -m venv /usr/local/lib/security-proxy/venv
 sudo /usr/local/lib/security-proxy/venv/bin/pip install -e /usr/local/lib/security-proxy
 
-# 3. config + grid cert the daemon owns (its own copy; re-copy on cert renewal)
+# 3. config + CA bundle (the grid certificate is pushed in at bootstrap, never copied)
 sudo mkdir -p /usr/local/etc/security-proxy \
              /usr/local/var/run/security-proxy/agent \
              /usr/local/var/run/security-proxy/ingest \
              /usr/local/var/log
 sudo cp config.daemon.sample.json /usr/local/etc/security-proxy/config.json
-sudo cp ~/.globus/usercert.pem ~/.globus/userkey.pem ~/.globus/cern-ca-bundle.pem \
-        /usr/local/etc/security-proxy/
-sudo chown root:wheel /usr/local/etc/security-proxy/config.json
-sudo chown _securityproxy:_securityproxy \
-     /usr/local/etc/security-proxy/usercert.pem \
-     /usr/local/etc/security-proxy/userkey.pem \
+sudo cp ~/.globus/cern-ca-bundle.pem /usr/local/etc/security-proxy/
+sudo chown root:wheel /usr/local/etc/security-proxy/config.json \
      /usr/local/etc/security-proxy/cern-ca-bundle.pem
 sudo chown _securityproxy:_securityproxy_clients /usr/local/var/run/security-proxy/agent
 sudo chown _securityproxy:_securityproxy_provisioners /usr/local/var/run/security-proxy/ingest
 sudo chmod 2750 /usr/local/var/run/security-proxy/agent /usr/local/var/run/security-proxy/ingest
-sudo chmod 600 /usr/local/etc/security-proxy/userkey.pem
 
 # 4. load the daemon (runs at boot, before login)
 sudo cp ch.cern.security-proxy.daemon.plist /Library/LaunchDaemons/ch.cern.security-proxy.plist
@@ -445,15 +518,18 @@ export NOMAD_TOKEN=$(security-proxy-token --socket $A nomad)
 security-proxy-bootstrap --socket $I
 ```
 
-To hold **no** secret files on the daemon at all, push the grid certificate in too:
-in the config set `"cert": {"ingest": "grid-cert"}` (and drop the `cert`/`key` file
-paths), then add a bootstrap slot for it. Either export it from the Keychain:
+The daemon holds **no** secret files: the sample config has
+`"cert": {"ingest": "grid-cert"}`, and bootstrap pushes the grid certificate from the
+Keychain. Keep the identity in the dedicated keychain and name it there (see
+"Retiring `~/.globus`" for why exporting from the login keychain fails):
 
 ```json
-{"grid-cert": {"keychain_identity": "My Grid Cert"}}
+{"grid-cert": {"keychain_identity": "My Grid Cert",
+               "keychain_file": "~/Library/Keychains/security-proxy.keychain-db"}}
 ```
 
-or, if your cert lives as PEM files, `{"grid-cert": {"file": ["~/.globus/usercert.pem", "~/.globus/userkey.pem"]}}`.
+Without a Keychain (Linux), use the PEM files instead:
+`{"grid-cert": {"file": ["~/.globus/usercert.pem", "~/.globus/userkey.pem"]}}`.
 
 mTLS routes return `503` until it is pushed; the key is only ever briefly
 materialised to a `0600` temp file while loading, never persisted.
