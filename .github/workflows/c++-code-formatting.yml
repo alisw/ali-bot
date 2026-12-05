@@ -45,8 +45,8 @@ jobs:
           sudo update-alternatives --set clang-format /usr/bin/clang-format-20
           sudo update-alternatives --set git-clang-format /usr/bin/git-clang-format-20
 
-      # We need to fetch the PR's head commit to base our cleanup commit on.
-      - name: Fetch PR branch
+      # Fetch the PR's base branch to find the common ancestor.
+      - name: Fetch PR base branch
         run: |
           git config --global user.email 'alibuild@cern.ch'
           git config --global user.name 'ALICE Action Bot'
@@ -120,7 +120,9 @@ jobs:
         run: |
           mkdir -p handoff
           echo "$PR_NUMBER" > handoff/pr_number
-      - uses: actions/upload-artifact@v7
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
           name: formatting-handoff
@@ -142,7 +144,7 @@ jobs:
           fetch-depth: 0
 
       # Fetch the PR's base branch to find the common ancestor.
-      - name: Update PR branch
+      - name: Fetch PR base branch
         run: git fetch origin "$BASE_BRANCH"
 
       - name: Check copyright headers
@@ -296,7 +298,7 @@ jobs:
           fetch-depth: 0
 
       # Fetch the PR's base branch to find the common ancestor.
-      - name: Update PR branch
+      - name: Fetch PR base branch
         run: git fetch origin "$BASE_BRANCH"
 
       - name: Find bad spacing
@@ -373,7 +375,8 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v7
+      - name: Checkout code
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
