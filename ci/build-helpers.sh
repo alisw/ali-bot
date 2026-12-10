@@ -28,11 +28,23 @@ function influxdb_push () {
   set -x
 }
 
+# MonALISA and analytics reporting are optional: the Linux jobs set
+# MONALISA_HOST/PORT and ALIBOT_ANALYTICS_ID to "" on purpose. Unconfigured means
+# "do not report", rather than an argparse usage error in every round's log.
+function report_monalisa () {
+  [ -n "$MONALISA_HOST" ] && [ -n "$MONALISA_PORT" ] || return 0
+  short_timeout report-metric-monalisa "$@"
+}
+function report_analytics () {
+  [ -n "$ALIBOT_ANALYTICS_ID" ] || return 0
+  short_timeout report-analytics "$@"
+}
+
 function report_state () {
   local current_state=$1
   # Push some metric about being up and running to Monalisa
-  short_timeout report-metric-monalisa --metric-path "github-pr-checker.${CI_NAME}_Nodes/$ALIBOT_ANALYTICS_USER_UUID" --metric-name state --metric-value "$current_state"
-  short_timeout report-analytics screenview --cd "$current_state"
+  report_monalisa --metric-path "github-pr-checker.${CI_NAME}_Nodes/$ALIBOT_ANALYTICS_USER_UUID" --metric-name state --metric-value "$current_state"
+  report_analytics screenview --cd "$current_state"
 
   # Calculate PR statistics
   local time_now prtime=
@@ -74,8 +86,8 @@ function report_state () {
   fi
 
   # Push to Google Analytics if configured
-  if [ -n "$ALIBOT_ANALYTICS_ID" ] && [ -n "$prtime" ]; then
-    short_timeout report-analytics timing --utc 'PR Building' --utv time --utt $((prtime * 1000)) --utl "$CHECK_NAME/$WORKER_INDEX"
+  if [ -n "$prtime" ]; then
+    report_analytics timing --utc 'PR Building' --utv time --utt $((prtime * 1000)) --utl "$CHECK_NAME/$WORKER_INDEX"
   fi
 }
 
