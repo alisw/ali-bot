@@ -162,6 +162,7 @@ JALIEN_SERVICE: dict | None = None
 #: request above the type's maximum, else the type's maximum: 31 for user tokens).
 DEFAULT_JALIEN_SERVICE_VALIDITY_DAYS = 1
 DEFAULT_ALIEN_REFRESH_SECONDS = 43200  # 12h; tokens are typically valid ~24h
+ALIEN_MINT_TIMEOUT = 120  # seconds to wait for jcentral's reply to a `token` request
 #: Retry bounds for when there is NO token yet. A failed refresh is harmless --
 #: the previous token stays in place -- but a failed FIRST mint leaves the proxy
 #: with nothing, and the worker refuses to start. Retry quickly until we hold a
@@ -1041,7 +1042,10 @@ async def mint_alien_token(source_ctx: ssl.SSLContext, endpoint: str | None = No
     async with websockets.connect(endpoint, ssl=source_ctx,
                                   happy_eyeballs_delay=0.25, interleave=1) as ws:
         await ws.send(request)
-        reply = json.loads(await ws.recv())
+        # Bounded: a jcentral that accepts the request and never answers would
+        # otherwise hold the mint (and the refresh loop behind it) forever. A
+        # `-u limited -noswitch` mint takes ~35 s (2026-12-10), so leave room.
+        reply = json.loads(await asyncio.wait_for(ws.recv(), ALIEN_MINT_TIMEOUT))
     results = reply.get("results") or []
     if not results:
         raise RuntimeError(f"JAliEn token request returned no results: {reply.get('metadata', reply)}")
