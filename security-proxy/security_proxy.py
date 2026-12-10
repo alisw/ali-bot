@@ -1006,6 +1006,16 @@ def _load_pem_into_context(ssl_ctx: ssl.SSLContext, cert_pem: str, key_pem: str 
         tmp_dir.rmdir()
 
 
+def _token_options(parser, cfg: dict, where: str) -> list[str]:
+    """A config section's extra `token` arguments, e.g. ["-u", "limited", "-noswitch"]."""
+    extra = cfg.get("options", [])
+    if not isinstance(extra, list) or not all(isinstance(o, str) and o for o in extra):
+        parser.error(f"{where}['options'] must be a list of non-empty strings")
+    if "-nomsg" in extra or "-v" in extra:
+        parser.error(f"{where}['options']: -nomsg and -v are set by the proxy; leave them out")
+    return extra
+
+
 async def mint_alien_token(source_ctx: ssl.SSLContext, endpoint: str | None = None,
                            options: list[str] | None = None) -> tuple[str, str]:
     """Obtain a short-lived JAliEn token certificate + key, authenticating with the
@@ -1018,10 +1028,12 @@ async def mint_alien_token(source_ctx: ssl.SSLContext, endpoint: str | None = No
         -> {"command": "token", "options": ["-nomsg"]}
         <- {"results": [{"tokencert": "<PEM>", "tokenkey": "<PEM>"}]}
     `endpoint` and `options` default to the global alien_token mode's (no validity
-    option: the server's default for user tokens, which is its maximum).
+    option: the server's default for user tokens, which is its maximum; plus any
+    configured `options`, e.g. `-u limited -noswitch` for a read-only token).
     Returns (tokencert_pem, tokenkey_pem)."""
     endpoint = endpoint or (ALIEN_TOKEN or {}).get("endpoint") or DEFAULT_ALIEN_ENDPOINT
-    request = json.dumps({"command": "token", "options": options or ["-nomsg"]})
+    options = options or (ALIEN_TOKEN or {}).get("options") or ["-nomsg"]
+    request = json.dumps({"command": "token", "options": options})
     # Happy eyeballs: race the addresses instead of trying them one by one.
     # jcentral publishes ~12 IPv6 and ~17 IPv4 addresses and IPv6 sorts first;
     # from aligpuci three of the IPv6 ones time out (2026-12-03), and taken in
@@ -1891,7 +1903,7 @@ async def attended_jalien_token() -> dict:
         return {"error": f"grid certificate not provisioned (slot '{e.slot}'): run security-proxy-bootstrap"}
     except Exception as exc:
         return {"error": f"grid certificate unusable: {exc}"}
-    options = ["-nomsg"]
+    options = ["-nomsg", *JALIEN_SERVICE.get("options", [])]
     if JALIEN_SERVICE["validity_days"]:
         options += ["-v", str(JALIEN_SERVICE["validity_days"])]
     try:
@@ -2800,8 +2812,10 @@ For ALICE grid upstreams (e.g. CCDB) a long-lived grid/host certificate can be k
 out of the upstream leg entirely by minting a short-lived JAliEn token from it:
   "cert": {"ingest": "grid-cert"},
   "alien_token": {"endpoint": "wss://alice-jcentral.cern.ch:8097/websocket/json",
-                  "refresh_seconds": 43200}
-The configured certificate is then used ONLY to authenticate to JAliEn central; the
+                  "refresh_seconds": 43200, "options": ["-u", "limited", "-noswitch"]}
+"options" (optional) are extra arguments to JAliEn's `token` command; the ones shown
+ask for a read-only token, which is also what the "jalien-token" agent service hands
+to builds. The configured certificate is then used ONLY to authenticate to JAliEn central; the
 returned token certificate is what the proxy presents upstream, and it is re-minted
 on the given interval (a failed refresh keeps the previous token rather than dropping
 to an unauthenticated context). This is what `alien-token-init` does, with no alienpy
@@ -3242,7 +3256,13 @@ browser/curl access. Header-matched routes take precedence over prefix routes.
         refresh = alien_cfg.get("refresh_seconds", DEFAULT_ALIEN_REFRESH_SECONDS)
         if not isinstance(refresh, int) or refresh <= 0:
             parser.error("alien_token['refresh_seconds'] must be a positive integer")
-        ALIEN_TOKEN = {"endpoint": endpoint, "refresh_seconds": refresh}
+        # Extra arguments to JAliEn's `token` command. ["-u", "limited", "-noswitch"]
+        # mints a read-only token: it is both what the proxy presents upstream and
+        # what the "jalien-token" agent service hands to builds, i.e. to code from
+        # pull requests, so it should carry no more than reading needs.
+        extra = _token_options(parser, alien_cfg, "alien_token")
+        ALIEN_TOKEN = {"endpoint": endpoint, "refresh_seconds": refresh,
+                       "options": ["-nomsg", *extra]}
 
     attended_cfg = config.get("attended_slots")
     if attended_cfg is not None:
@@ -3283,7 +3303,8 @@ browser/curl access. Header-matched routes take precedence over prefix routes.
         if isinstance(days, bool) or not isinstance(days, int) or days < 0:
             parser.error("jalien_token_service['validity_days'] must be a non-negative integer "
                          "(whole days, JAliEn's `token -v`; 0 = server default)")
-        JALIEN_SERVICE = {"gate": gate, "endpoint": endpoint, "validity_days": days}
+        JALIEN_SERVICE = {"gate": gate, "endpoint": endpoint, "validity_days": days,
+                          "options": _token_options(parser, svc_cfg, "jalien_token_service")}
 
     rotate_master()  # seed the initial gate secret before serving
     agent_path = Path(config.get("agent_socket", DEFAULT_AGENT_SOCKET)).expanduser()
