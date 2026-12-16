@@ -1,0 +1,151 @@
+---
+name: Cleanup PR reusable workflow
+
+'on':
+  workflow_call:
+    inputs:
+      artifact-name:
+        type: string
+        required: true
+        description: Name of the artifact uploaded by the unprivileged workflow.
+      branch-prefix:
+        type: string
+        required: true
+        description: Prefix of the branch pushed to alibuild's fork (PR number is appended).
+      commit-message:
+        type: string
+        required: true
+        description: Message of the commit built from the patch.
+      pr-title:
+        type: string
+        required: true
+        description: Title of the cleanup PR (" #<PR number>" is appended).
+      tool:
+        type: string
+        required: true
+        description: How the tool is named in the PR body ("run <tool> yourself").
+      pr-body-footer:
+        type: string
+        required: true
+        description: Last paragraph of the PR body.
+    secrets:
+      alibuild_github_token:
+        required: true
+        description: >-
+          Token used to push to alibuild's fork and open the cleanup PR.
+
+permissions: {}
+
+jobs:
+  cleanup:
+    if: github.repository_owner == 'AliceO2Group'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      pull-requests: read
+    steps:
+      # Must come first: checkout deletes everything in the workspace.
+      - name: Checkout code
+        uses: actions/checkout@v7          # base repo, default branch
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Download artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: handoff
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Validate handoff
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -o pipefail
+          ls -l handoff
+          n=$(cat handoff/pr_number)
+          [[ "$n" =~ ^[0-9]+$ ]] || { echo "bad PR number"; exit 1; }
+          has_updates=$(cat handoff/has_updates 2>/dev/null || true)
+          [[ "$has_updates" =~ ^[01]$ ]] || {
+            echo "No usable result ('$has_updates'); leaving cleanup branch alone"
+            exit 0
+          }
+          # Take everything else from the API, never from the artifact.
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$n" > pr.json
+          [ "$(jq -r .head.sha pr.json)" = "$RUN_HEAD_SHA" ] ||
+            { echo "stale run, skipping"; exit 0; }
+          {
+            echo "number=$n"
+            echo "head_sha=$RUN_HEAD_SHA"
+            echo "has_updates=$has_updates"
+            echo "label=$(jq -r .head.label pr.json)"
+            echo "url=$(jq -r .html_url pr.json)"
+            echo "valid=true"
+          } >> "$GITHUB_OUTPUT"
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$n/files" --paginate \
+            --jq '.[].filename' > changed_files.txt
+
+      - name: Build cleanup commit
+        id: commit
+        if: steps.pr.outputs.valid == 'true'
+        env:
+          N: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          HAS_UPDATES: ${{ steps.pr.outputs.has_updates }}
+          COMMIT_MESSAGE: ${{ inputs.commit-message }}
+        run: |
+          set -o pipefail
+          git config user.email 'alibuild@cern.ch'
+          git config user.name 'ALICE Action Bot'
+          echo cleanup_commit= >> "$GITHUB_OUTPUT"
+          if [ "$HAS_UPDATES" = 0 ]; then
+            echo "Nothing to fix; any existing cleanup branch will be deleted."
+            exit 0
+          fi
+          [ -s handoff/cleanup.patch ] ||
+            { echo "::error::Fixes were reported but there is no patch"; exit 1; }
+          echo "Found cleanup.patch ($(wc -l < handoff/cleanup.patch) lines)"
+          git fetch origin "refs/pull/$N/head"
+          git checkout --detach "$HEAD_SHA"
+          # The patch may only touch files the PR already touches,
+          # and never workflow files.
+          git apply --numstat handoff/cleanup.patch | cut -f3 | while read -r f; do
+            grep -qxF -- "$f" changed_files.txt && [[ "$f" != .github/* ]] ||
+              { echo "patch touches unexpected file: $f"; exit 1; }
+          done
+          # Apply only the diff and commit with a fixed identity and message,
+          # so nothing from the patch's metadata ends up in the commit.
+          git apply --index handoff/cleanup.patch
+          git commit -m "$COMMIT_MESSAGE"
+          echo cleanup_commit=HEAD >> "$GITHUB_OUTPUT"
+
+      # An empty CLEANUP_COMMIT means delete the branch.
+      - name: Update cleanup branch
+        if: steps.pr.outputs.valid == 'true'
+        env:
+          REMOTE_URL: "https://alibuild:${{ secrets.alibuild_github_token }}@github.com/alibuild/${{ github.event.repository.name }}"
+          CLEANUP_COMMIT: ${{ steps.commit.outputs.cleanup_commit }}
+          BRANCH_PREFIX: ${{ inputs.branch-prefix }}
+          N: ${{ steps.pr.outputs.number }}
+        run: git push -f "$REMOTE_URL" "$CLEANUP_COMMIT:refs/heads/$BRANCH_PREFIX$N"
+
+      - name: Create pull request with fixes
+        uses: alisw/pull-request@v2
+        if: steps.pr.outputs.valid == 'true' && steps.commit.outputs.cleanup_commit != ''
+        with:
+          source_branch: 'alibuild:${{ inputs.branch-prefix }}${{ steps.pr.outputs.number }}'
+          destination_branch: ${{ steps.pr.outputs.label }}
+          github_token: ${{ secrets.alibuild_github_token }}
+          pr_title: >-
+            ${{ inputs.pr-title }} #${{ steps.pr.outputs.number }}
+          pr_body: >-
+            Your PR ${{ steps.pr.outputs.url }} cannot be merged as is. You should
+            either run ${{ inputs.tool }} yourself and update the pull request, or
+            merge this PR in yours.
+
+            ${{ inputs.pr-body-footer }}
+        continue-on-error: true
