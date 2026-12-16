@@ -174,7 +174,12 @@ if [ -n "$JALIEN_TOKEN_CERT" ] && [ -n "$JALIEN_TOKEN_KEY" ]; then
   jalien_token_cert=$JALIEN_TOKEN_CERT
   jalien_token_key=$JALIEN_TOKEN_KEY
   HAVE_JALIEN_TOKEN=1
-elif jalien_token=$(short_timeout alien.py token -v 1); then
+elif jalien_token=$(short_timeout alien.py token -v 1 -u limited -noswitch); then
+  # Read-only, as the security-proxy mints it for the Linux workers
+  # (alien_token "options" in ci-jobs): whatever we build is PR code, and
+  # `-u limited` reads the catalogue and CCDB but cannot write to the grid.
+  # -noswitch keeps the token's identity fixed to "limited". Takes longer
+  # than a plain token (~35 s seen); TIMEOUT (120 s) covers it.
   jalien_token_cert=$(echo "$jalien_token" | sed -n '/^-----BEGIN CERTIFICATE-----$/,/^-----END CERTIFICATE-----$/p')
   jalien_token_key=$(echo "$jalien_token" | sed -n '/^-----BEGIN RSA PRIVATE KEY-----$/,/^-----END RSA PRIVATE KEY-----$/p')
   HAVE_JALIEN_TOKEN=1
